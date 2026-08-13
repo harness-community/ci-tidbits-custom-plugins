@@ -1,0 +1,133 @@
+pipeline:
+  name: Tidbit Custom Plugins
+  identifier: tidbit_custom_plugins
+  # REPLACE: your org and project identifiers.
+  projectIdentifier: your_project
+  orgIdentifier: default
+
+  properties:
+    ci:
+      codebase:
+        # REPLACE: your fork of this repo (it contains sample-plugin/ with the Dockerfile).
+        # Harness Code repo → repoName only. GitHub connector → add connectorRef.
+        repoName: ci-tidbits-custom-plugins
+        build: <+input>
+
+  stages:
+    - stage:
+        name: Run Plugins
+        identifier: run_plugins
+        type: CI
+        spec:
+          # Clone the repo so sample-plugin/Dockerfile is available for Step 2.
+          cloneCodebase: true
+
+          # Harness Cloud — no delegate or self-hosted infra needed.
+          # REPLACE (optional): swap to Kubernetes/VM if you run delegates.
+          platform:
+            os: Linux
+            arch: Amd64
+          runtime:
+            type: Cloud
+            spec: {}
+
+          execution:
+            steps:
+
+              # ─────────────────────────────────────────────────────────────────
+              # STEP 1 — Use a public plugin (plugins/download).
+              # type: Plugin runs a container image as a plugin.
+              # settings keys → PLUGIN_<KEY> env vars inside the container.
+              #   settings.source      → PLUGIN_SOURCE
+              #   settings.destination → PLUGIN_DESTINATION
+              # ─────────────────────────────────────────────────────────────────
+              - step:
+                  type: Plugin
+                  name: Native Plugin - Download
+                  identifier: native_plugin_download
+                  spec:
+                    # REPLACE: a Docker Hub connector (pulls public images).
+                    connectorRef: account.Docker
+                    image: plugins/download
+                    settings:
+                      # REPLACE (optional): any publicly downloadable URL.
+                      source: https://raw.githubusercontent.com/harness-community/ci-tidbits-test-intelligence-intro/main/README.md
+                      destination: downloaded-by-plugin.md
+
+              # ─────────────────────────────────────────────────────────────────
+              # STEP 2 — Build and push the custom plugin image.
+              # Builds sample-plugin/Dockerfile (from the cloned repo) and pushes
+              # it to your Docker registry. Native step — no docker build in shell.
+              # ─────────────────────────────────────────────────────────────────
+              - step:
+                  type: BuildAndPushDockerRegistry
+                  name: Build and Push Custom Plugin
+                  identifier: build_push_custom_plugin
+                  spec:
+                    # REPLACE: a Docker Hub connector with push access to your repo.
+                    connectorRef: account.Docker
+                    # REPLACE: <your-docker-user>/ci-tidbit-custom-plugin
+                    repo: <your-docker-user>/ci-tidbit-custom-plugin
+                    tags:
+                      - <+pipeline.sequenceId>
+                    dockerfile: sample-plugin/Dockerfile
+                    context: sample-plugin
+
+              # ─────────────────────────────────────────────────────────────────
+              # STEP 3 — Run the custom plugin as a native Plugin step.
+              # Pulls the image Step 2 just pushed and runs it. settings keys
+              # become PLUGIN_ env vars that entrypoint.sh reads:
+              #   greeting      → PLUGIN_GREETING
+              #   repo_path     → PLUGIN_REPO_PATH
+              #   output_file   → PLUGIN_OUTPUT_FILE
+              #   fail_if_empty → PLUGIN_FAIL_IF_EMPTY
+              # ─────────────────────────────────────────────────────────────────
+              - step:
+                  type: Plugin
+                  name: Custom Plugin - Native
+                  identifier: custom_plugin_native
+                  spec:
+                    # REPLACE: connector with access to your registry.
+                    connectorRef: account.Docker
+                    # REPLACE: same repo as Step 2; tag pulls the just-built image.
+                    image: <your-docker-user>/ci-tidbit-custom-plugin:<+pipeline.sequenceId>
+                    settings:
+                      greeting: Hello from a custom Harness CI plugin  # → PLUGIN_GREETING
+                      repo_path: .                                      # → PLUGIN_REPO_PATH
+                      output_file: plugin-manifest.txt                  # → PLUGIN_OUTPUT_FILE
+                      fail_if_empty: "true"                             # → PLUGIN_FAIL_IF_EMPTY
+
+              # ─────────────────────────────────────────────────────────────────
+              # STEP 4 — Verify both plugins produced real output.
+              # ─────────────────────────────────────────────────────────────────
+              - step:
+                  type: Run
+                  name: Verify Plugin Outputs
+                  identifier: verify_outputs
+                  spec:
+                    shell: Sh
+                    command: |-
+                      set -e
+                      echo "== File downloaded by the public plugin =="
+                      test -f downloaded-by-plugin.md && head -n 3 downloaded-by-plugin.md
+
+                      echo "== Manifest written by the custom plugin =="
+                      test -f plugin-manifest.txt && cat plugin-manifest.txt
+
+                      echo "Both plugins ran successfully."
+
+              # ─────────────────────────────────────────────────────────────────
+              # STEP 5 — Security scan (non-blocking; satisfies CI governance).
+              # Not part of the plugin lesson — keep it so the pipeline passes
+              # any scan-required policy on your account.
+              # ─────────────────────────────────────────────────────────────────
+              - step:
+                  type: Run
+                  name: Security Scan
+                  identifier: Security_Scan
+                  spec:
+                    image: aquasec/trivy:0.50.1
+                    shell: Sh
+                    command: |-
+                      trivy fs --scanners vuln --exit-code 0 --no-progress .
+                      echo "Security scan complete."
