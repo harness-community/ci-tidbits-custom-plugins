@@ -15,11 +15,17 @@ pipeline:
 
   stages:
     - stage:
-        name: Run Plugins
-        identifier: run_plugins
+        name: Build and Run Calculator Plugin
+        identifier: build_and_run_calculator
         type: CI
+        failureStrategies:
+          - onFailure:
+              errors:
+                - AllErrors
+              action:
+                type: MarkAsFailure
         spec:
-          # Clone the repo so sample-plugin/Dockerfile is available for Step 2.
+          # Clone the repo so sample-plugin/Dockerfile is available to build.
           cloneCodebase: true
 
           # Harness Cloud — no delegate or self-hosted infra needed.
@@ -35,29 +41,10 @@ pipeline:
             steps:
 
               # ─────────────────────────────────────────────────────────────────
-              # STEP 1 — Use a public plugin (plugins/download).
-              # type: Plugin runs a container image as a plugin.
-              # settings keys → PLUGIN_<KEY> env vars inside the container.
-              #   settings.source      → PLUGIN_SOURCE
-              #   settings.destination → PLUGIN_DESTINATION
-              # ─────────────────────────────────────────────────────────────────
-              - step:
-                  type: Plugin
-                  name: Native Plugin - Download
-                  identifier: native_plugin_download
-                  spec:
-                    # REPLACE: a Docker Hub connector (pulls public images).
-                    connectorRef: account.Docker
-                    image: plugins/download
-                    settings:
-                      # REPLACE (optional): any publicly downloadable URL.
-                      source: https://raw.githubusercontent.com/harness-community/ci-tidbits-test-intelligence-intro/main/README.md
-                      destination: downloaded-by-plugin.md
-
-              # ─────────────────────────────────────────────────────────────────
-              # STEP 2 — Build and push the custom plugin image.
-              # Builds sample-plugin/Dockerfile (from the cloned repo) and pushes
-              # it to your Docker registry. Native step — no docker build in shell.
+              # STEP 1 — Build and push the custom plugin image.
+              # Native BuildAndPushDockerRegistry (not docker build in a shell).
+              # Builds sample-plugin/Dockerfile and pushes it so later Plugin
+              # steps can pull the same tag.
               # ─────────────────────────────────────────────────────────────────
               - step:
                   type: BuildAndPushDockerRegistry
@@ -74,60 +61,59 @@ pipeline:
                     context: sample-plugin
 
               # ─────────────────────────────────────────────────────────────────
-              # STEP 3 — Run the custom plugin as a native Plugin step.
-              # Pulls the image Step 2 just pushed and runs it. settings keys
-              # become PLUGIN_ env vars that entrypoint.sh reads:
-              #   greeting      → PLUGIN_GREETING
-              #   repo_path     → PLUGIN_REPO_PATH
-              #   output_file   → PLUGIN_OUTPUT_FILE
-              #   fail_if_empty → PLUGIN_FAIL_IF_EMPTY
+              # STEP 2 — Run the image we just pushed as a native Plugin step.
+              # settings keys become PLUGIN_ env vars that entrypoint.py reads:
+              #   operation → PLUGIN_OPERATION
+              #   values    → PLUGIN_VALUES
+              # The plugin appends KEY=value lines to $DRONE_OUTPUT, so Harness
+              # exposes OPERATION / VALUES / RESULT / MESSAGE as output variables.
               # ─────────────────────────────────────────────────────────────────
               - step:
                   type: Plugin
-                  name: Custom Plugin - Native
-                  identifier: custom_plugin_native
+                  name: Calculator Plugin - Add
+                  identifier: calculator_plugin_add
                   spec:
                     # REPLACE: connector with access to your registry.
                     connectorRef: account.Docker
-                    # REPLACE: same repo as Step 2; tag pulls the just-built image.
+                    # REPLACE: same repo as Step 1; tag pulls the just-built image.
                     image: <your-docker-user>/ci-tidbit-custom-plugin:<+pipeline.sequenceId>
                     settings:
-                      greeting: Hello from a custom Harness CI plugin  # → PLUGIN_GREETING
-                      repo_path: .                                      # → PLUGIN_REPO_PATH
-                      output_file: plugin-manifest.txt                  # → PLUGIN_OUTPUT_FILE
-                      fail_if_empty: "true"                             # → PLUGIN_FAIL_IF_EMPTY
+                      operation: add
+                      values: "2,3,5"
 
               # ─────────────────────────────────────────────────────────────────
-              # STEP 4 — Verify both plugins produced real output.
+              # STEP 3 — Reuse the same plugin image with a different operation.
+              # ─────────────────────────────────────────────────────────────────
+              - step:
+                  type: Plugin
+                  name: Calculator Plugin - Multiply
+                  identifier: calculator_plugin_multiply
+                  spec:
+                    connectorRef: account.Docker
+                    image: <your-docker-user>/ci-tidbit-custom-plugin:<+pipeline.sequenceId>
+                    settings:
+                      operation: multiply
+                      values: "2,3,5"
+
+              # ─────────────────────────────────────────────────────────────────
+              # STEP 4 — Consume the plugin output variables from $DRONE_OUTPUT.
+              # <+steps.STEP_ID.output.outputVariables.VAR_NAME>
               # ─────────────────────────────────────────────────────────────────
               - step:
                   type: Run
-                  name: Verify Plugin Outputs
-                  identifier: verify_outputs
+                  name: Use Plugin Output Variables
+                  identifier: use_output_variables
                   spec:
                     shell: Sh
                     command: |-
                       set -e
-                      echo "== File downloaded by the public plugin =="
-                      test -f downloaded-by-plugin.md && head -n 3 downloaded-by-plugin.md
+                      ADD_RESULT="<+steps.calculator_plugin_add.output.outputVariables.RESULT>"
+                      MULTIPLY_RESULT="<+steps.calculator_plugin_multiply.output.outputVariables.RESULT>"
 
-                      echo "== Manifest written by the custom plugin =="
-                      test -f plugin-manifest.txt && cat plugin-manifest.txt
+                      echo "Add step said: <+steps.calculator_plugin_add.output.outputVariables.MESSAGE>"
+                      echo "Multiply step said: <+steps.calculator_plugin_multiply.output.outputVariables.MESSAGE>"
 
-                      echo "Both plugins ran successfully."
+                      test "${ADD_RESULT}" = "10"
+                      test "${MULTIPLY_RESULT}" = "30"
 
-              # ─────────────────────────────────────────────────────────────────
-              # STEP 5 — Security scan (non-blocking; satisfies CI governance).
-              # Not part of the plugin lesson — keep it so the pipeline passes
-              # any scan-required policy on your account.
-              # ─────────────────────────────────────────────────────────────────
-              - step:
-                  type: Run
-                  name: Security Scan
-                  identifier: Security_Scan
-                  spec:
-                    image: aquasec/trivy:0.50.1
-                    shell: Sh
-                    command: |-
-                      trivy fs --scanners vuln --exit-code 0 --no-progress .
-                      echo "Security scan complete."
+                      echo "Custom calculator plugin exported output variables to subsequent steps."
